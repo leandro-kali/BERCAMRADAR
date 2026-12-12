@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#090d16" />
+  <title>Copiloto RMBH - Radar & Semáforo</title>
+  <style>
+    :root {
+      --bg: #090d16;
+      --card: #131b2e;
+      --border: #26334d;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --danger: #ef4444;
+      --warn: #f59e0b;
+      --ok: #22c55e;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      padding: 10px;
+      gap: 10px;
+      user-select: none;
+    }
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: var(--card);
+      padding: 10px 14px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      font-size: 0.85rem;
+    }
+    .dot {
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--danger);
+      margin-right: 6px;
+    }
+    .dot.on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .hud-main {
+      display: grid;
+      grid-template-columns: 1fr 1.2fr;
+      gap: 10px;
+    }
+    .speed-card, .limit-card {
+      background: var(--card);
+      border: 2px solid var(--border);
+      border-radius: 16px;
+      padding: 14px 10px;
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+    }
+    .speed-card.overspeed {
+      background: #450a0a;
+      border-color: var(--danger);
+      animation: blink 0.7s infinite;
+    }
+    @keyframes blink { 50% { opacity: 0.82; } }
+    .speed-num { font-size: 3.8rem; font-weight: 900; line-height: 1; }
+    .speed-lbl { font-size: 0.8rem; color: var(--muted); margin-top: 4px; }
+    .limit-ring {
+      width: 84px;
+      height: 84px;
+      border-radius: 50%;
+      border: 8px solid var(--danger);
+      background: #fff;
+      color: #0f172a;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 2rem;
+      font-weight: 900;
+    }
+    .limit-ring.idle {
+      border-color: #475569;
+      background: #1e293b;
+      color: #94a3b8;
+      font-size: 1.3rem;
+    }
+    .primary-alert {
+      background: var(--card);
+      border: 2px solid var(--border);
+      border-radius: 16px;
+      padding: 14px;
+      text-align: center;
+    }
+    .primary-alert.radar { background: #3b0d11; border-color: var(--danger); }
+    .primary-alert.signal { background: #3b1d06; border-color: var(--warn); }
+    .pa-title { font-size: 1.25rem; font-weight: 800; }
+    .pa-dist { font-size: 2.4rem; font-weight: 900; color: var(--accent); line-height: 1.1; }
+    .pa-sub { font-size: 0.85rem; color: #cbd5e1; margin-top: 2px; }
+    .secondary-alert {
+      background: #0f172a;
+      border: 1px dashed #334155;
+      border-radius: 12px;
+      padding: 8px 12px;
+      font-size: 0.85rem;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .quick-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+    }
+    button {
+      border: none;
+      border-radius: 12px;
+      padding: 13px 6px;
+      font-weight: 800;
+      font-size: 0.95rem;
+      color: #fff;
+      cursor: pointer;
+    }
+    button:active { transform: scale(0.96); }
+    .btn-start { grid-column: span 4; background: var(--ok); color: #052e16; font-size: 1.1rem; padding: 15px; }
+    .btn-spd { background: #b91c1c; border: 1px solid #f87171; }
+    .btn-sig { background: #d97706; grid-column: span 2; }
+    .btn-tool { background: #1e293b; border: 1px solid #334155; font-size: 0.82rem; grid-column: span 2; }
+    .footer-info {
+      background: var(--card);
+      border-radius: 10px;
+      padding: 8px 12px;
+      font-size: 0.78rem;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+  </style>
+</head>
+<body>
+
+  <div class="topbar">
+    <div><span id="dot" class="dot"></span><strong id="gpsTxt">GPS Parado</strong></div>
+    <div>Cone: <strong id="coneStatus" style="color:#38bdf8">±38° Ativo</strong></div>
+    <div id="accTxt">±--m</div>
+  </div>
+
+  <div class="hud-main">
+    <div id="speedCard" class="speed-card">
+      <div id="speedNum" class="speed-num">0</div>
+      <div class="speed-lbl">km/h • Rumo <span id="hdgTxt">--</span></div>
+    </div>
+    <div class="limit-card">
+      <div id="limitRing" class="limit-ring idle">--</div>
+      <div class="speed-lbl" id="limitCaption">Sem limite ativo</div>
+    </div>
+  </div>
+
+  <div id="primaryBox" class="primary-alert">
+    <div id="paTitle" class="pa-title">Aguardando início</div>
+    <div id="paDist" class="pa-dist">--</div>
+    <div id="paSub" class="pa-sub">Toque em Iniciar Monitoramento</div>
+  </div>
+
+  <div class="secondary-alert">
+    <span>2º Alvo na sequência:</span>
+    <strong id="nextTargetTxt" style="color:#f8fafc">Nenhum próximo</strong>
+  </div>
+
+  <div class="quick-grid">
+    <button id="btnStart" class="btn-start" onclick="toggleGPS()">▶ INICIAR COPILOTO RMBH</button>
+
+    <button class="btn-spd" onclick="quickAdd('radar', 40)">+ 40</button>
+    <button class="btn-spd" onclick="quickAdd('radar', 50)">+ 50</button>
+    <button class="btn-spd" onclick="quickAdd('radar', 60)">+ 60</button>
+    <button class="btn-spd" onclick="quickAdd('radar', 70)">+ 70</button>
+
+    <button class="btn-spd" onclick="quickAdd('radar', 80)">+ 80</button>
+    <button class="btn-spd" onclick="quickAdd('radar', 100)">+ 100</button>
+    <button class="btn-sig" onclick="quickAdd('semaforo', null)">🚦 + Semáforo</button>
+
+    <button class="btn-tool" onclick="syncOnline()">🌐 Buscar Online (15km)</button>
+    <button class="btn-tool" onclick="document.getElementById('fileInput').click()">📂 Importar JSON</button>
+    <button class="btn-tool" onclick="exportJSON()">💾 Exportar Backup</button>
+    <button class="btn-tool" onclick="toggleCone()">🧭 Alternar Cone/360°</button>
+  </div>
+
+  <input type="file" id="fileInput" accept=".json" style="display:none" onchange="importJSON(event)" />
+
+  <div class="footer-info">
+    <span>Base: <strong id="cntTotal" style="color:#fff">0</strong> pts</span>
+    <span>Meus: <strong id="cntCustom" style="color:#38bdf8">0</strong></span>
+    <span id="statusMsg">Pronto</span>
+  </div>
+
+<script>
+  let watchId = null;
+  let wakeLock = null;
+  let audioCtx = null;
+  let posAtual = null;
+  let lastSync = null;
+  let useCone = true;
+  let points = [];
+  let prevDistances = new Map();
+  let announcedFar = new Set();
+  let announcedNear = new Set();
+  let lastOverspeedBeep = 0;
+
+  async function loadStorage() {
+    try {
+      const raw = localStorage.getItem('rmbh_copiloto_v2');
+      if (raw) points = JSON.parse(raw);
+    } catch (e) { points = []; }
+
+    if (points.length === 0) {
+      try {
+        const resp = await fetch('./base_rmbh.json');
+        if (resp.ok) {
+          const baseArquivo = await resp.json();
+          if (Array.isArray(baseArquivo) && baseArquivo.length > 0) {
+            points = baseArquivo;
+            saveStorage();
+            document.getElementById('statusMsg').innerText = `Base local carregada: ${points.length} pts`;
+          }
+        }
+      } catch (e) {}
+    }
+
+    refreshCounters();
+  }
+
+  function saveStorage() {
+    localStorage.setItem('rmbh_copiloto_v2', JSON.stringify(points));
+    refreshCounters();
+  }
+
+  function refreshCounters() {
+    document.getElementById('cntTotal').innerText = points.length;
+    document.getElementById('cntCustom').innerText = points.filter(p => p.custom).length;
+  }
+
+  function toggleCone() {
+    useCone = !useCone;
+    document.getElementById('coneStatus').innerText = useCone ? '±38° Ativo' : '360° Geral';
+    speak(useCone ? 'Filtro direcional ativado.' : 'Modo trezentos e sessenta graus.');
+  }
+
+  // Bipe sintetizado sem atraso (Web Audio API)
+  function playTone(freq = 880, duration = 0.14, type = 'sine') {
+    try {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = type;
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.25, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + duration);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start();
+      osc.stop(audioCtx.currentTime + duration);
+    } catch (e) {}
+  }
+
+  function speak(texto, interrupt = true) {
+    if (!('speechSynthesis' in window)) return;
+    if (interrupt) window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(texto);
+    u.lang = 'pt-BR';
+    u.rate = 1.22;
+    window.speechSynthesis.speak(u);
+  }
+
+  async function keepScreenOn() {
+    try {
+      if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen');
+    } catch (e) {}
+  }
+
+  function toggleGPS() {
+    if (watchId !== null) {
+      navigator.geolocation.clearWatch(watchId);
+      watchId = null;
+      if (wakeLock) wakeLock.release();
+      document.getElementById('btnStart').innerText = '▶ INICIAR COPILOTO RMBH';
+      document.getElementById('btnStart').style.background = '#22c55e';
+      document.getElementById('btnStart').style.color = '#052e16';
+      document.getElementById('dot').classList.remove('on');
+      document.getElementById('gpsTxt').innerText = 'GPS Parado';
+      return;
+    }
+
+    playTone(660, 0.12);
+    speak('Copiloto Grande B H iniciado.');
+    keepScreenOn();
+
+    document.getElementById('btnStart').innerText = '⏹ PARAR COPILOTO';
+    document.getElementById('btnStart').style.background = '#ef4444';
+    document.getElementById('btnStart').style.color = '#fff';
+    document.getElementById('dot').classList.add('on');
+    document.getElementById('gpsTxt').innerText = 'GPS Ativo';
+
+    watchId = navigator.geolocation.watchPosition(onGPS, err => {
+      document.getElementById('statusMsg').innerText = 'Erro GPS: ' + err.message;
+    }, {
+      enableHighAccuracy: true,
+      maximumAge: 800,
+      timeout: 8000
+    });
+  }
+
+  // Distância em metros (Haversine)
+  function distMeters(lat1, lon1, lat2, lon2) {
+    const R = 6371000;
+    const dLat = (lat2 - lat1) * Math.PI / 180;
+    const dLon = (lon2 - lon1) * Math.PI / 180;
+    const a = Math.sin(dLat / 2) ** 2 +
+              Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
+              Math.sin(dLon / 2) ** 2;
+    return R * 2 * Math.atan2(mathSqrt(a), Math.sqrt(1 - a));
+  }
+  function mathSqrt(x) { return Math.sqrt(Math.max(0, x)); }
+
+  // Azimute (bearing) de A para B em graus (0-360)
+  function bearingDeg(lat1, lon1, lat2, lon2) {
+    const p1 = lat1 * Math.PI / 180;
+    const p2 = lat2 * Math.PI / 180;
+    const dl = (lon2 - lon1) * Math.PI / 180;
+    const y = Math.sin(dl) * Math.cos(p2);
+    const x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl);
+    return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+  }
+
+  function angleDiff(a, b) {
+    let diff = Math.abs(a - b) % 360;
+    return diff > 180 ? 360 - diff : diff;
+  }
+
+  function onGPS(position) {
+    const { latitude, longitude, speed, heading, accuracy } = position.coords;
+    const kmh = speed ? Math.round(speed * 3.6) : 0;
+    posAtual = { lat: latitude, lon: longitude, heading, kmh };
+
+    document.getElementById('speedNum').innerText = kmh;
+    document.getElementById('accTxt').innerText = `±${Math.round(accuracy)}m`;
+    document.getElementById('hdgTxt').innerText = heading !== null ? `${Math.round(heading)}°` : '--';
+
+    if (points.length === 0 && (!lastSync || distMeters(latitude, longitude, lastSync.lat, lastSync.lon) > 10000)) {
+      syncOnline();
+    }
+
+    processTargets(latitude, longitude, kmh, heading);
+  }
+
+  function processTargets(lat, lon, kmh, heading) {
+    const candidatos = [];
+
+    for (const pt of points) {
+      const d = distMeters(lat, lon, pt.lat, pt.lon);
+      if (d > 650) {
+        prevDistances.delete(pt.id);
+        continue;
+      }
+
+      const prevD = prevDistances.get(pt.id);
+      prevDistances.set(pt.id, d);
+
+      // Se a distância está aumentando e já passou bem perto (< 60m), já ultrapassou
+      const afastando = prevD !== undefined && d > prevD + 2.5 && d < 120;
+      if (afastando) {
+        announcedFar.delete(pt.id);
+        announcedNear.delete(pt.id);
+        continue;
+      }
+
+      // Filtro de cone direcional quando o carro está em movimento (> 10 km/h) e há heading válido
+      if (useCone && kmh > 10 && heading !== null && !isNaN(heading)) {
+        const azimute = bearingDeg(lat, lon, pt.lat, pt.lon);
+        const diff = angleDiff(heading, azimute);
+        if (diff > 38) continue;
+      }
+
+      const raioAlerta = pt.type === 'radar' ? 350 : 170;
+      if (d <= raioAlerta) {
+        candidatos.push({ ...pt, dist: d });
+      }
+    }
+
+    candidatos.sort((a, b) => a.dist - b.dist);
+
+    const primaryBox = document.getElementById('primaryBox');
+    const paTitle = document.getElementById('paTitle');
+    const paDist = document.getElementById('paDist');
+    const paSub = document.getElementById('paSub');
+    const limitRing = document.getElementById('limitRing');
+    const limitCaption = document.getElementById('limitCaption');
+    const speedCard = document.getElementById('speedCard');
+    const nextTargetTxt = document.getElementById('nextTargetTxt');
+
+    primaryBox.className = 'primary-alert';
+    speedCard.className = 'speed-card';
+
+    if (candidatos.length === 0) {
+      paTitle.innerText = 'Via Livre';
+      paDist.innerText = '--';
+      paSub.innerText = 'Nenhum radar ou semáforo no cone à frente';
+      limitRing.className = 'limit-ring idle';
+      limitRing.innerText = '--';
+      limitCaption.innerText = 'Sem limite ativo';
+      nextTargetTxt.innerText = 'Nenhum próximo';
+      return;
+    }
+
+    // Alvo 1 (mais próximo)
+    const t1 = candidatos[0];
+    const d1 = Math.round(t1.dist);
+    const isRadar = t1.type === 'radar';
+
+    primaryBox.classList.add(isRadar ? 'radar' : 'signal');
+    paTitle.innerText = isRadar ? '⚠️ RADAR À FRENTE' : '🚦 SEMÁFORO À FRENTE';
+    paDist.innerText = `${d1} m`;
+    paSub.innerText = t1.label || (isRadar ? 'Fiscalização Eletrônica' : 'Cruzamento Semaforizado');
+
+    if (isRadar && t1.maxspeed) {
+      limitRing.className = 'limit-ring';
+      limitRing.innerText = t1.maxspeed;
+      limitCaption.innerText = `Limite ${t1.maxspeed} km/h`;
+
+      if (kmh > t1.maxspeed) {
+        speedCard.classList.add('overspeed');
+        const now = Date.now();
+        if (now - lastOverspeedBeep > 2200) {
+          lastOverspeedBeep = now;
+          playTone(1250, 0.12, 'square');
+          setTimeout(() => playTone(1250, 0.12, 'square'), 160);
+        }
+      }
+    } else {
+      limitRing.className = 'limit-ring idle';
+      limitRing.innerText = isRadar ? '!' : '🚦';
+      limitCaption.innerText = isRadar ? 'Velocidade não informada' : 'Atenção ao sinal';
+    }
+
+    // Alvo 2 (sequência imediata, típico de BH a cada 100-250m)
+    if (candidatos.length > 1) {
+      const t2 = candidatos[1];
+      const d2 = Math.round(t2.dist);
+      nextTargetTxt.innerText = `${t2.type === 'radar' ? 'Radar' : 'Semáforo'} a ${d2}m${t2.maxspeed ? ' (' + t2.maxspeed + ' km/h)' : ''}`;
+    } else {
+      nextTargetTxt.innerText = 'Nenhum próximo';
+    }
+
+    // Disparo de voz curto e anti-encavalamento
+    if (!announcedFar.has(t1.id)) {
+      announcedFar.add(t1.id);
+      playTone(isRadar ? 920 : 620, 0.13);
+      if (isRadar) {
+        const velTxt = t1.maxspeed ? ` ${t1.maxspeed}` : '';
+        speak(`Radar${velTxt} a ${d1} metros.`, true);
+      } else {
+        speak(`Semáforo a ${d1} metros.`, true);
+      }
+    } else if (isRadar && d1 <= 110 && !announcedNear.has(t1.id)) {
+      announcedNear.add(t1.id);
+      if (t1.maxspeed && kmh > t1.maxspeed) {
+        speak(`Atenção, limite ${t1.maxspeed}.`, true);
+      }
+    }
+  }
+
+  function quickAdd(type, speedLimit) {
+    if (!posAtual) {
+      alert('Ative o GPS primeiro para marcar o ponto exato.');
+      return;
+    }
+    const novo = {
+      id: 'me_' + Date.now(),
+      type: type,
+      lat: Number(posAtual.lat.toFixed(6)),
+      lon: Number(posAtual.lon.toFixed(6)),
+      maxspeed: speedLimit,
+      label: type === 'radar' ? `Meu Radar ${speedLimit} km/h` : 'Meu Semáforo',
+      custom: true
+    };
+    points.push(novo);
+    saveStorage();
+    playTone(1050, 0.12);
+    speak(type === 'radar' ? `Radar ${speedLimit} salvo.` : 'Semáforo salvo.', true);
+    document.getElement
