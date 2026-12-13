@@ -37,6 +37,7 @@
       border-radius: 12px;
       border: 1px solid var(--border);
       font-size: 0.85rem;
+      gap: 8px;
     }
     .dot {
       display: inline-block;
@@ -132,6 +133,7 @@
     .btn-spd { background: #b91c1c; border: 1px solid #f87171; }
     .btn-sig { background: #d97706; grid-column: span 2; }
     .btn-tool { background: #1e293b; border: 1px solid #334155; font-size: 0.82rem; grid-column: span 2; }
+    .btn-tool.off { opacity: 0.55; }
     .footer-info {
       background: var(--card);
       border-radius: 10px;
@@ -189,8 +191,10 @@
 
     <button class="btn-tool" onclick="syncOnline()">🌐 Buscar Online (15km)</button>
     <button class="btn-tool" onclick="document.getElementById('fileInput').click()">📂 Importar JSON</button>
-    <button class="btn-tool" onclick="exportJSON()">💾 Exportar Backup</button>
+    <button class="btn-tool" onclick="exportJSON()">💾 Exportar Meus Pontos</button>
     <button class="btn-tool" onclick="toggleCone()">🧭 Alternar Cone/360°</button>
+    <button id="btnSigVoice" class="btn-tool" onclick="toggleSignalVoice()">🔊 Voz de semáforo: ON</button>
+    <button class="btn-tool" onclick="undoLast()">↶ Desfazer último ponto</button>
   </div>
 
   <input type="file" id="fileInput" accept=".json" style="display:none" onchange="importJSON(event)" />
@@ -202,55 +206,130 @@
   </div>
 
 <script>
+  const BASE_URL = './base_rmbh.json';
+  const KEY_BASE = 'rmbh_base_v3';       // cópia da base, para uso offline
+  const KEY_EXTRA = 'rmbh_extra_v3';     // pontos buscados online / importados
+  const KEY_CUSTOM = 'rmbh_custom_v3';   // pontos marcados por você
+  const KEY_OLD = 'rmbh_copiloto_v2';    // formato antigo (migrado uma vez)
+
+  const CONE_DEG = 38;        // meia-abertura do cone de alerta
+  const DIR_TOL = 70;         // tolerância ao sentido de fiscalização do radar
+  const MAX_ACC = 80;         // ignora alertas com precisão pior que isso (m)
+  const CLUSTER_SEM = 50;     // agrupamento de semáforos (m)
+  const CLUSTER_RAD = 22;     // deduplicação de radares (m)
+
   let watchId = null;
   let wakeLock = null;
   let audioCtx = null;
   let posAtual = null;
   let lastSync = null;
   let useCone = true;
+  let voiceSignals = true;
+
+  let basePts = [];
+  let extraPts = [];
+  let customPts = [];
   let points = [];
+
   let prevDistances = new Map();
+  let passed = new Set();
   let announcedFar = new Set();
   let announcedNear = new Set();
   let lastOverspeedBeep = 0;
+  let lastFix = null;       // {lat, lon} do último fix usado para calcular rumo
+  let calcHeading = null;   // {deg, t}
 
-  async function loadStorage() {
+  const $ = id => document.getElementById(id);
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+  const setStatus = msg => { $('statusMsg').textContent = msg; };
+
+  // ---------- Armazenamento ----------
+  function readJSON(key, fallback) {
     try {
-      const raw = localStorage.getItem('rmbh_copiloto_v2');
-      if (raw) points = JSON.parse(raw);
-    } catch (e) { points = []; }
+      const raw = localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : fallback;
+    } catch (e) { return fallback; }
+  }
+  function writeJSON(key, value) {
+    try { localStorage.setItem(key, JSON.stringify(value)); return true; }
+    catch (e) { setStatus('Falha ao gravar no aparelho (espaço cheio?)'); return false; }
+  }
 
-    if (points.length === 0) {
-      try {
-        const resp = await fetch('./base_rmbh.json');
-        if (resp.ok) {
-          const baseArquivo = await resp.json();
-          if (Array.isArray(baseArquivo) && baseArquivo.length > 0) {
-            points = baseArquivo;
-            saveStorage();
-            document.getElementById('statusMsg').innerText = `Base local carregada: ${points.length} pts`;
-          }
-        }
-      } catch (e) {}
-    }
+  function validPoint(p) {
+    return p && (p.type === 'radar' || p.type === 'semaforo') &&
+           Number.isFinite(p.lat) && Number.isFinite(p.lon) &&
+           p.lat > -90 && p.lat < 90 && p.lon > -180 && p.lon < 180;
+  }
 
+  function rebuild() {
+    const byId = new Map();
+    for (const p of basePts) byId.set(p.id, p);
+    for (const p of extraPts) byId.set(p.id, p);
+    for (const p of customPts) byId.set(p.id, p);
+    points = [...byId.values()];
     refreshCounters();
   }
 
-  function saveStorage() {
-    localStorage.setItem('rmbh_copiloto_v2', JSON.stringify(points));
-    refreshCounters();
+  async function loadStorage() {
+    customPts = readJSON(KEY_CUSTOM, []).filter(validPoint);
+    extraPts = readJSON(KEY_EXTRA, []).filter(validPoint);
+
+    // migração do formato v2: só os pontos marcados por você
+    const old = readJSON(KEY_OLD, null);
+    if (Array.isArray(old)) {
+      const ids = new Set(customPts.map(p => p.id));
+      for (const p of old) if (p && p.custom && validPoint(p) && !ids.has(p.id)) customPts.push(p);
+      writeJSON(KEY_CUSTOM, customPts);
+      try { localStorage.removeItem(KEY_OLD); } catch (e) {}
+    }
+
+    // a base do servidor sempre vence a cópia local (atualiza quando você regenera o JSON)
+    let origem = '';
+    try {
+      const resp = await fetch(BASE_URL, { cache: 'no-cache' });
+      if (resp.ok) {
+        const arr = await resp.json();
+        if (Array.isArray(arr) && arr.length) {
+          basePts = arr.filter(validPoint);
+          writeJSON(KEY_BASE, basePts);
+          origem = `Base atualizada: ${basePts.length} pts`;
+        }
+      }
+    } catch (e) {}
+    if (!basePts.length) {
+      basePts = readJSON(KEY_BASE, []).filter(validPoint);
+      origem = basePts.length ? `Base offline: ${basePts.length} pts` : 'Sem base. Use "Buscar Online" ou importe um JSON.';
+    }
+
+    rebuild();
+    setStatus(origem);
   }
 
   function refreshCounters() {
-    document.getElementById('cntTotal').innerText = points.length;
-    document.getElementById('cntCustom').innerText = points.filter(p => p.custom).length;
+    $('cntTotal').textContent = points.length;
+    $('cntCustom').textContent = customPts.length;
   }
 
+  // ---------- Controles ----------
   function toggleCone() {
     useCone = !useCone;
-    document.getElementById('coneStatus').innerText = useCone ? '±38° Ativo' : '360° Geral';
+    updateConeLabel(null);
     speak(useCone ? 'Filtro direcional ativado.' : 'Modo trezentos e sessenta graus.');
+  }
+
+  function toggleSignalVoice() {
+    voiceSignals = !voiceSignals;
+    const b = $('btnSigVoice');
+    b.textContent = `${voiceSignals ? '🔊' : '🔇'} Voz de semáforo: ${voiceSignals ? 'ON' : 'OFF'}`;
+    b.classList.toggle('off', !voiceSignals);
+  }
+
+  function updateConeLabel(heading) {
+    const el = $('coneStatus');
+    if (!useCone) { el.textContent = '360° Geral'; el.style.color = '#38bdf8'; return; }
+    if (heading === null && watchId !== null) { el.textContent = 'Sem rumo (360°)'; el.style.color = '#f59e0b'; return; }
+    el.textContent = `±${CONE_DEG}° Ativo`;
+    el.style.color = '#38bdf8';
   }
 
   // Bipe sintetizado sem atraso (Web Audio API)
@@ -282,35 +361,47 @@
 
   async function keepScreenOn() {
     try {
-      if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen');
+      if ('wakeLock' in navigator) {
+        wakeLock = await navigator.wakeLock.request('screen');
+        wakeLock.addEventListener('release', () => { wakeLock = null; });
+      }
     } catch (e) {}
   }
+
+  // O sistema solta o wake lock quando a aba perde o foco; pega de novo ao voltar
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && watchId !== null && !wakeLock) keepScreenOn();
+  });
 
   function toggleGPS() {
     if (watchId !== null) {
       navigator.geolocation.clearWatch(watchId);
       watchId = null;
-      if (wakeLock) wakeLock.release();
-      document.getElementById('btnStart').innerText = '▶ INICIAR COPILOTO RMBH';
-      document.getElementById('btnStart').style.background = '#22c55e';
-      document.getElementById('btnStart').style.color = '#052e16';
-      document.getElementById('dot').classList.remove('on');
-      document.getElementById('gpsTxt').innerText = 'GPS Parado';
+      if (wakeLock) { wakeLock.release(); wakeLock = null; }
+      $('btnStart').textContent = '▶ INICIAR COPILOTO RMBH';
+      $('btnStart').style.background = '#22c55e';
+      $('btnStart').style.color = '#052e16';
+      $('dot').classList.remove('on');
+      $('gpsTxt').textContent = 'GPS Parado';
+      updateConeLabel(null);
       return;
     }
+    if (!('geolocation' in navigator)) { alert('Este navegador não tem GPS.'); return; }
 
     playTone(660, 0.12);
     speak('Copiloto Grande B H iniciado.');
     keepScreenOn();
+    lastFix = null;
+    calcHeading = null;
 
-    document.getElementById('btnStart').innerText = '⏹ PARAR COPILOTO';
-    document.getElementById('btnStart').style.background = '#ef4444';
-    document.getElementById('btnStart').style.color = '#fff';
-    document.getElementById('dot').classList.add('on');
-    document.getElementById('gpsTxt').innerText = 'GPS Ativo';
+    $('btnStart').textContent = '⏹ PARAR COPILOTO';
+    $('btnStart').style.background = '#ef4444';
+    $('btnStart').style.color = '#fff';
+    $('dot').classList.add('on');
+    $('gpsTxt').textContent = 'GPS Ativo';
 
     watchId = navigator.geolocation.watchPosition(onGPS, err => {
-      document.getElementById('statusMsg').innerText = 'Erro GPS: ' + err.message;
+      setStatus('Erro GPS: ' + err.message);
     }, {
       enableHighAccuracy: true,
       maximumAge: 800,
@@ -318,7 +409,7 @@
     });
   }
 
-  // Distância em metros (Haversine)
+  // ---------- Geometria ----------
   function distMeters(lat1, lon1, lat2, lon2) {
     const R = 6371000;
     const dLat = (lat2 - lat1) * Math.PI / 180;
@@ -326,11 +417,9 @@
     const a = Math.sin(dLat / 2) ** 2 +
               Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
               Math.sin(dLon / 2) ** 2;
-    return R * 2 * Math.atan2(mathSqrt(a), Math.sqrt(1 - a));
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   }
-  function mathSqrt(x) { return Math.sqrt(Math.max(0, x)); }
 
-  // Azimute (bearing) de A para B em graus (0-360)
   function bearingDeg(lat1, lon1, lat2, lon2) {
     const p1 = lat1 * Math.PI / 180;
     const p2 = lat2 * Math.PI / 180;
@@ -341,82 +430,118 @@
   }
 
   function angleDiff(a, b) {
-    let diff = Math.abs(a - b) % 360;
+    const diff = Math.abs(a - b) % 360;
     return diff > 180 ? 360 - diff : diff;
   }
 
+  // ---------- GPS ----------
   function onGPS(position) {
     const { latitude, longitude, speed, heading, accuracy } = position.coords;
-    const kmh = speed ? Math.round(speed * 3.6) : 0;
-    posAtual = { lat: latitude, lon: longitude, heading, kmh };
+    const now = Date.now();
 
-    document.getElementById('speedNum').innerText = kmh;
-    document.getElementById('accTxt').innerText = `±${Math.round(accuracy)}m`;
-    document.getElementById('hdgTxt').innerText = heading !== null ? `${Math.round(heading)}°` : '--';
+    // rumo calculado pelos últimos fixes (o heading do GPS é ruim em baixa velocidade)
+    if (lastFix) {
+      const moved = distMeters(lastFix.lat, lastFix.lon, latitude, longitude);
+      if (moved >= 8) {
+        calcHeading = { deg: bearingDeg(lastFix.lat, lastFix.lon, latitude, longitude), t: now };
+        lastFix = { lat: latitude, lon: longitude };
+      }
+    } else {
+      lastFix = { lat: latitude, lon: longitude };
+    }
+
+    const kmh = speed ? Math.round(speed * 3.6) : 0;
+    let hdg = null;
+    if (heading !== null && heading !== undefined && !isNaN(heading) && kmh >= 5) hdg = heading;
+    else if (calcHeading && now - calcHeading.t < 8000) hdg = calcHeading.deg;
+
+    posAtual = { lat: latitude, lon: longitude, heading: hdg, kmh };
+
+    $('speedNum').textContent = kmh;
+    $('accTxt').textContent = `±${Math.round(accuracy)}m`;
+    $('hdgTxt').textContent = hdg !== null ? `${Math.round(hdg)}°` : '--';
+    updateConeLabel(hdg);
 
     if (points.length === 0 && (!lastSync || distMeters(latitude, longitude, lastSync.lat, lastSync.lon) > 10000)) {
       syncOnline();
     }
 
-    processTargets(latitude, longitude, kmh, heading);
+    if (accuracy > MAX_ACC) {
+      setStatus(`Sinal GPS fraco (±${Math.round(accuracy)}m): alertas pausados`);
+      return;
+    }
+    processTargets(latitude, longitude, kmh, hdg);
+  }
+
+  // Raio de alerta por tempo de reação (radar ~14 s, semáforo ~7 s)
+  function alertRadius(type, kmh) {
+    const ms = kmh / 3.6;
+    return type === 'radar' ? clamp(ms * 14, 300, 900) : clamp(ms * 7, 150, 300);
+  }
+
+  function describe(p) {
+    if (p.type === 'semaforo') return 'Semáforo';
+    if (p.avg) return 'velocidade média';
+    return p.maxspeed ? String(p.maxspeed) : 'avanço';
   }
 
   function processTargets(lat, lon, kmh, heading) {
     const candidatos = [];
+    const coneOn = useCone && kmh > 10 && heading !== null;
 
     for (const pt of points) {
+      // filtro rápido por caixa (~1,1 km) antes do cálculo caro
+      if (Math.abs(pt.lat - lat) > 0.011 || Math.abs(pt.lon - lon) > 0.012) continue;
+
       const d = distMeters(lat, lon, pt.lat, pt.lon);
-      if (d > 650) {
+      const raio = alertRadius(pt.type, kmh);
+
+      // longe o bastante: libera o ponto para ser anunciado de novo numa próxima passagem
+      if (d > raio * 1.3 + 50) {
         prevDistances.delete(pt.id);
-        continue;
-      }
-
-      const prevD = prevDistances.get(pt.id);
-      prevDistances.set(pt.id, d);
-
-      // Se a distância está aumentando e já passou bem perto (< 60m), já ultrapassou
-      const afastando = prevD !== undefined && d > prevD + 2.5 && d < 120;
-      if (afastando) {
+        passed.delete(pt.id);
         announcedFar.delete(pt.id);
         announcedNear.delete(pt.id);
         continue;
       }
+      if (d > raio) { prevDistances.set(pt.id, d); continue; }
 
-      // Filtro de cone direcional quando o carro está em movimento (> 10 km/h) e há heading válido
-      if (useCone && kmh > 10 && heading !== null && !isNaN(heading)) {
+      const prevD = prevDistances.get(pt.id);
+      prevDistances.set(pt.id, d);
+
+      // já passou por ele (ficou a menos de 120 m e a distância voltou a crescer)
+      if (prevD !== undefined && d > prevD + 2.5 && d < 120) passed.add(pt.id);
+      if (passed.has(pt.id)) continue;
+
+      if (coneOn) {
         const azimute = bearingDeg(lat, lon, pt.lat, pt.lon);
-        const diff = angleDiff(heading, azimute);
-        if (diff > 38) continue;
+        if (angleDiff(heading, azimute) > CONE_DEG) continue;
+        // radar com sentido conhecido: ignora o da pista contrária
+        if (pt.type === 'radar' && Number.isFinite(pt.dir) && angleDiff(heading, pt.dir) > DIR_TOL) continue;
       }
 
-      const raioAlerta = pt.type === 'radar' ? 350 : 170;
-      if (d <= raioAlerta) {
-        candidatos.push({ ...pt, dist: d });
-      }
+      candidatos.push({ ...pt, dist: d });
     }
 
     candidatos.sort((a, b) => a.dist - b.dist);
 
-    const primaryBox = document.getElementById('primaryBox');
-    const paTitle = document.getElementById('paTitle');
-    const paDist = document.getElementById('paDist');
-    const paSub = document.getElementById('paSub');
-    const limitRing = document.getElementById('limitRing');
-    const limitCaption = document.getElementById('limitCaption');
-    const speedCard = document.getElementById('speedCard');
-    const nextTargetTxt = document.getElementById('nextTargetTxt');
+    const primaryBox = $('primaryBox');
+    const limitRing = $('limitRing');
+    const limitCaption = $('limitCaption');
+    const speedCard = $('speedCard');
+    const nextTargetTxt = $('nextTargetTxt');
 
     primaryBox.className = 'primary-alert';
     speedCard.className = 'speed-card';
 
     if (candidatos.length === 0) {
-      paTitle.innerText = 'Via Livre';
-      paDist.innerText = '--';
-      paSub.innerText = 'Nenhum radar ou semáforo no cone à frente';
+      $('paTitle').textContent = 'Via Livre';
+      $('paDist').textContent = '--';
+      $('paSub').textContent = coneOn ? 'Nenhum radar ou semáforo no cone à frente' : 'Nenhum radar ou semáforo por perto';
       limitRing.className = 'limit-ring idle';
-      limitRing.innerText = '--';
-      limitCaption.innerText = 'Sem limite ativo';
-      nextTargetTxt.innerText = 'Nenhum próximo';
+      limitRing.textContent = '--';
+      limitCaption.textContent = 'Sem limite ativo';
+      nextTargetTxt.textContent = 'Nenhum próximo';
       return;
     }
 
@@ -426,57 +551,66 @@
     const isRadar = t1.type === 'radar';
 
     primaryBox.classList.add(isRadar ? 'radar' : 'signal');
-    paTitle.innerText = isRadar ? '⚠️ RADAR À FRENTE' : '🚦 SEMÁFORO À FRENTE';
-    paDist.innerText = `${d1} m`;
-    paSub.innerText = t1.label || (isRadar ? 'Fiscalização Eletrônica' : 'Cruzamento Semaforizado');
+    $('paTitle').textContent = isRadar ? '⚠️ RADAR À FRENTE' : '🚦 SEMÁFORO À FRENTE';
+    $('paDist').textContent = `${d1} m`;
+    $('paSub').textContent = t1.label || (isRadar ? 'Fiscalização Eletrônica' : 'Cruzamento Semaforizado');
 
-    if (isRadar && t1.maxspeed) {
+    // O limite exibido vem do primeiro radar da fila (mesmo que haja um semáforo antes dele)
+    const rad = candidatos.find(c => c.type === 'radar');
+    if (rad && rad.maxspeed) {
       limitRing.className = 'limit-ring';
-      limitRing.innerText = t1.maxspeed;
-      limitCaption.innerText = `Limite ${t1.maxspeed} km/h`;
+      limitRing.textContent = rad.maxspeed;
+      limitCaption.textContent = rad.avg ? `Média por trecho ${rad.maxspeed} km/h` : `Limite ${rad.maxspeed} km/h`;
 
-      if (kmh > t1.maxspeed) {
+      if (kmh > rad.maxspeed) {
         speedCard.classList.add('overspeed');
-        const now = Date.now();
-        if (now - lastOverspeedBeep > 2200) {
-          lastOverspeedBeep = now;
+        const agora = Date.now();
+        if (agora - lastOverspeedBeep > 2200) {
+          lastOverspeedBeep = agora;
           playTone(1250, 0.12, 'square');
           setTimeout(() => playTone(1250, 0.12, 'square'), 160);
         }
       }
+    } else if (rad) {
+      limitRing.className = 'limit-ring idle';
+      limitRing.textContent = '!';
+      limitCaption.textContent = 'Radar de avanço / sem limite';
     } else {
       limitRing.className = 'limit-ring idle';
-      limitRing.innerText = isRadar ? '!' : '🚦';
-      limitCaption.innerText = isRadar ? 'Velocidade não informada' : 'Atenção ao sinal';
+      limitRing.textContent = '🚦';
+      limitCaption.textContent = 'Atenção ao sinal';
     }
 
-    // Alvo 2 (sequência imediata, típico de BH a cada 100-250m)
+    // Alvo 2
     if (candidatos.length > 1) {
       const t2 = candidatos[1];
-      const d2 = Math.round(t2.dist);
-      nextTargetTxt.innerText = `${t2.type === 'radar' ? 'Radar' : 'Semáforo'} a ${d2}m${t2.maxspeed ? ' (' + t2.maxspeed + ' km/h)' : ''}`;
+      nextTargetTxt.textContent = `${t2.type === 'radar' ? 'Radar' : 'Semáforo'} a ${Math.round(t2.dist)}m${t2.maxspeed ? ' (' + t2.maxspeed + ' km/h)' : ''}`;
     } else {
-      nextTargetTxt.innerText = 'Nenhum próximo';
+      nextTargetTxt.textContent = 'Nenhum próximo';
     }
 
-    // Disparo de voz curto e anti-encavalamento
-    if (!announcedFar.has(t1.id)) {
-      announcedFar.add(t1.id);
-      playTone(isRadar ? 920 : 620, 0.13);
-      if (isRadar) {
-        const velTxt = t1.maxspeed ? ` ${t1.maxspeed}` : '';
-        speak(`Radar${velTxt} a ${d1} metros.`, true);
+    // Voz: primeiro alvo que vale a pena falar (radar, ou semáforo se a voz estiver ligada)
+    const alvo = candidatos.find(c => c.type === 'radar' || voiceSignals);
+    if (!alvo) return;
+    const dA = Math.round(alvo.dist);
+    const alvoRadar = alvo.type === 'radar';
+
+    if (!announcedFar.has(alvo.id)) {
+      announcedFar.add(alvo.id);
+      playTone(alvoRadar ? 920 : 620, 0.13);
+      if (alvoRadar) {
+        const txt = alvo.avg ? 'Radar de velocidade média' : alvo.maxspeed ? `Radar ${alvo.maxspeed}` : 'Radar de avanço';
+        speak(`${txt} a ${dA} metros.`, true);
       } else {
-        speak(`Semáforo a ${d1} metros.`, true);
+        speak(`Semáforo a ${dA} metros.`, true);
       }
-    } else if (isRadar && d1 <= 110 && !announcedNear.has(t1.id)) {
-      announcedNear.add(t1.id);
-      if (t1.maxspeed && kmh > t1.maxspeed) {
-        speak(`Atenção, limite ${t1.maxspeed}.`, true);
-      }
+    } else if (alvoRadar && dA <= 110 && !announcedNear.has(alvo.id)) {
+      announcedNear.add(alvo.id);
+      if (alvo.maxspeed && kmh > alvo.maxspeed) speak(`Atenção, limite ${alvo.maxspeed}.`, true);
     }
   }
 
+  // ---------- Pontos do usuário ----------
   function quickAdd(type, speedLimit) {
     if (!posAtual) {
       alert('Ative o GPS primeiro para marcar o ponto exato.');
@@ -491,8 +625,172 @@
       label: type === 'radar' ? `Meu Radar ${speedLimit} km/h` : 'Meu Semáforo',
       custom: true
     };
-    points.push(novo);
-    saveStorage();
+    // grava o sentido da marcação: o radar só alertará para quem vem nesse sentido
+    if (type === 'radar' && posAtual.heading !== null && posAtual.kmh > 10) {
+      novo.dir = Math.round(posAtual.heading);
+    }
+    customPts.push(novo);
+    writeJSON(KEY_CUSTOM, customPts);
+    rebuild();
     playTone(1050, 0.12);
     speak(type === 'radar' ? `Radar ${speedLimit} salvo.` : 'Semáforo salvo.', true);
-    document.getElement
+    setStatus(`Salvo: ${novo.label}`);
+  }
+
+  function undoLast() {
+    if (!customPts.length) { setStatus('Nenhum ponto seu para desfazer'); return; }
+    const p = customPts.pop();
+    writeJSON(KEY_CUSTOM, customPts);
+    rebuild();
+    playTone(500, 0.12);
+    setStatus(`Removido: ${p.label}`);
+  }
+
+  // ---------- Busca online (Overpass) ----------
+  const ENDPOINTS = [
+    'https://overpass-api.de/api/interpreter',
+    'https://overpass.kumi.systems/api/interpreter'
+  ];
+
+  function parseDir(tags) {
+    const raw = String(tags['camera:direction'] || tags['direction'] || '').split(';')[0].trim().toUpperCase();
+    if (!raw) return null;
+    const card = { N: 0, NNE: 22, NE: 45, ENE: 67, E: 90, ESE: 112, SE: 135, SSE: 157,
+                   S: 180, SSW: 202, SW: 225, WSW: 247, W: 270, WNW: 292, NW: 315, NNW: 337 };
+    if (raw in card) return card[raw];
+    const n = parseFloat(raw);
+    return Number.isFinite(n) ? ((Math.round(n) % 360) + 360) % 360 : null;
+  }
+
+  function parseSpeed(tags) {
+    const raw = String(tags.maxspeed || '').trim().toLowerCase();
+    if (!raw || raw.includes('mph')) return null;
+    const digits = raw.split(';')[0].replace(/\D/g, '');
+    return digits ? parseInt(digits, 10) : null;
+  }
+
+  function elementToPoint(el) {
+    if (typeof el.lat !== 'number' || typeof el.lon !== 'number') return null;
+    const tags = el.tags || {};
+    const isRadar = tags.highway === 'speed_camera' ||
+                    ['maxspeed', 'traffic_signals', 'average_speed'].includes(tags.enforcement);
+    const nome = tags.name || tags.ref || '';
+    const avg = isRadar && (tags.enforcement === 'average_speed' ||
+                nome.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').includes('velocidade media'));
+    const vel = isRadar ? parseSpeed(tags) : null;
+    const p = {
+      id: 'osm_' + el.id,
+      type: isRadar ? 'radar' : 'semaforo',
+      lat: Number(el.lat.toFixed(6)),
+      lon: Number(el.lon.toFixed(6)),
+      maxspeed: vel,
+      label: !isRadar ? 'Semáforo' : avg ? 'Radar de velocidade média' : vel ? `Radar ${vel} km/h` : (nome || 'Radar de avanço'),
+      custom: false
+    };
+    const dir = isRadar ? parseDir(tags) : null;
+    if (dir !== null) p.dir = dir;
+    if (avg) p.avg = true;
+    return p;
+  }
+
+  async function syncOnline() {
+    if (!posAtual) {
+      alert('Ative o GPS primeiro: a busca usa um raio de 15 km ao redor de você.');
+      return;
+    }
+    const { lat, lon } = posAtual;
+    const a = `(around:15000,${lat},${lon})`;
+    const query = `[out:json][timeout:30];(node["highway"="speed_camera"]${a};node["enforcement"="maxspeed"]${a};` +
+                  `node["enforcement"="traffic_signals"]${a};node["enforcement"="average_speed"]${a};` +
+                  `node["highway"="traffic_signals"]${a};);out body;`;
+    setStatus('Buscando online...');
+    lastSync = { lat, lon };
+
+    for (const url of ENDPOINTS) {
+      try {
+        const resp = await fetch(url, { method: 'POST', body: 'data=' + encodeURIComponent(query),
+                                        headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const json = await resp.json();
+        const novos = (json.elements || []).map(elementToPoint).filter(Boolean);
+
+        // descarta o que já existe (mesmo id ou mesmo tipo a poucos metros)
+        const existentes = [...basePts, ...extraPts, ...customPts];
+        const ids = new Set(existentes.map(p => p.id));
+        let add = 0;
+        for (const p of novos) {
+          if (ids.has(p.id)) continue;
+          const lim = p.type === 'radar' ? CLUSTER_RAD : CLUSTER_SEM;
+          const dup = existentes.some(e => e.type === p.type &&
+            Math.abs(e.lat - p.lat) < 0.001 && Math.abs(e.lon - p.lon) < 0.001 &&
+            distMeters(e.lat, e.lon, p.lat, p.lon) < lim &&
+            !(p.type === 'radar' && Number.isFinite(e.dir) && Number.isFinite(p.dir) && angleDiff(e.dir, p.dir) > 45));
+          if (dup) continue;
+          extraPts.push(p);
+          existentes.push(p);
+          add++;
+        }
+        writeJSON(KEY_EXTRA, extraPts);
+        rebuild();
+        setStatus(`Online: +${add} novos (de ${novos.length} encontrados)`);
+        return;
+      } catch (e) {
+        setStatus('Falha em ' + new URL(url).host + ': ' + e.message);
+      }
+    }
+    setStatus('Busca online falhou em todos os servidores');
+  }
+
+  // ---------- Backup ----------
+  function exportJSON() {
+    if (!customPts.length) { setStatus('Você ainda não marcou nenhum ponto'); return; }
+    const blob = new Blob([JSON.stringify(customPts, null, 1)], { type: 'application/json' });
+    const a = document.createElement('a');
+    const d = new Date();
+    const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+    a.href = URL.createObjectURL(blob);
+    a.download = `copiloto_meus_pontos_${stamp}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    setStatus(`Exportados ${customPts.length} pontos`);
+  }
+
+  function importJSON(event) {
+    const file = event.target.files && event.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const arr = JSON.parse(reader.result);
+        if (!Array.isArray(arr)) throw new Error('o arquivo não é uma lista');
+        const idsCustom = new Set(customPts.map(p => p.id));
+        const idsExtra = new Set(extraPts.map(p => p.id));
+        let nc = 0, ne = 0, ruins = 0;
+        for (const p of arr) {
+          if (!validPoint(p)) { ruins++; continue; }
+          if (p.custom) {
+            if (!idsCustom.has(p.id)) { customPts.push(p); idsCustom.add(p.id); nc++; }
+          } else if (!idsExtra.has(p.id)) { extraPts.push(p); idsExtra.add(p.id); ne++; }
+        }
+        writeJSON(KEY_CUSTOM, customPts);
+        writeJSON(KEY_EXTRA, extraPts);
+        rebuild();
+        setStatus(`Importado: ${nc} seus + ${ne} da base` + (ruins ? ` (${ruins} inválidos ignorados)` : ''));
+      } catch (e) {
+        setStatus('Importação falhou: ' + e.message);
+      }
+      event.target.value = '';
+    };
+    reader.readAsText(file);
+  }
+
+  // ---------- Início ----------
+  loadStorage();
+  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
+</script>
+</body>
+</html>
